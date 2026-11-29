@@ -939,7 +939,17 @@ impl<'w> Renderer<'w> {
                     clip,
                     ..
                 } => {
-                    FontProvider::require_coverage(&self.font, &text)?;
+                    if cfg!(target_os = "ios") {
+                        let missing = FontProvider::missing_glyphs(&self.font, &text);
+                        if !missing.is_empty() {
+                            tracing::warn!(
+                                count = missing.len(),
+                                "font lacks some GPU text glyphs; continuing on iOS"
+                            );
+                        }
+                    } else {
+                        FontProvider::require_coverage(&self.font, &text)?;
+                    }
                     let key = TextCacheKey::new(&text, size, line_height, color, &styles, glow);
                     active_text_keys.insert(key.clone());
                     let handle = if let Some(handle) = self.text_cache.get(&key).cloned() {
