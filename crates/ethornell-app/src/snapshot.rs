@@ -1049,6 +1049,58 @@ pub(crate) fn layout_direct_bitmap_text(
     bitmap_width: u32,
     bitmap_height: u32,
 ) -> (Vec<DirectTextGlyph>, i32) {
+    layout_direct_bitmap_text_inner(
+        bytes,
+        start_x,
+        start_y,
+        size,
+        bold,
+        spacing,
+        packed_rgb,
+        bitmap_width,
+        bitmap_height,
+        false,
+    )
+}
+
+pub(crate) fn layout_direct_bitmap_text_str(
+    text: &str,
+    start_x: i32,
+    start_y: i32,
+    size: u32,
+    bold: bool,
+    spacing: i32,
+    packed_rgb: u32,
+    bitmap_width: u32,
+    bitmap_height: u32,
+) -> (Vec<DirectTextGlyph>, i32) {
+    layout_direct_bitmap_text_inner(
+        text.as_bytes(),
+        start_x,
+        start_y,
+        size,
+        bold,
+        spacing,
+        packed_rgb,
+        bitmap_width,
+        bitmap_height,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_direct_bitmap_text_inner(
+    bytes: &[u8],
+    start_x: i32,
+    start_y: i32,
+    size: u32,
+    bold: bool,
+    spacing: i32,
+    packed_rgb: u32,
+    bitmap_width: u32,
+    bitmap_height: u32,
+    utf8: bool,
+) -> (Vec<DirectTextGlyph>, i32) {
     if !valid_text_raster(size as f32, bytes.len()) {
         return (Vec::new(), 0);
     }
@@ -1062,13 +1114,28 @@ pub(crate) fn layout_direct_bitmap_text(
     let mut index = 0;
     let mut allocated = 0usize;
     while index < bytes.len() && bytes[index] != 0 {
-        let lead = bytes[index];
-        // sub_42FA80: 0x80..0x9F and 0xE0..0xFF lead a double-byte code.
-        let double = lead >= 0x80 && !(0xA0..0xE0).contains(&lead);
-        let code = if double {
-            (u32::from(lead) << 8) | u32::from(bytes.get(index + 1).copied().unwrap_or(0))
+        let (code, double, step_len, glyph_text) = if utf8 {
+            let ch = std::str::from_utf8(&bytes[index..])
+                .ok()
+                .and_then(|s| s.chars().next())
+                .unwrap_or('\0');
+            let double = !ch.is_ascii() && !('\u{FF61}'..='\u{FF9F}').contains(&ch);
+            let draw = if ch == '\x7f' {
+                "\u{2014}".to_string()
+            } else {
+                ch.to_string()
+            };
+            (ch as u32, double, ch.len_utf8().max(1), Some(draw))
         } else {
-            u32::from(lead)
+            let lead = bytes[index];
+            // sub_42FA80: 0x80..0x9F and 0xE0..0xFF lead a double-byte code.
+            let double = lead >= 0x80 && !(0xA0..0xE0).contains(&lead);
+            let code = if double {
+                (u32::from(lead) << 8) | u32::from(bytes.get(index + 1).copied().unwrap_or(0))
+            } else {
+                u32::from(lead)
+            };
+            (code, double, if double { 2 } else { 1 }, None)
         };
         if code >= 0x20 {
             let width = if double { size } else { size >> 1 };
@@ -1089,7 +1156,10 @@ pub(crate) fn layout_direct_bitmap_text(
                 record_raster_error("direct text cell budget exceeded");
                 return (Vec::new(), 0);
             }
-            let ink = direct_text_glyph_cell(code, size, bold);
+            let ink = match glyph_text.as_deref() {
+                Some(draw) => direct_text_glyph_cell_str(draw, size, bold),
+                None => direct_text_glyph_cell(code, size, bold),
+            };
             if ink.is_empty() && size != 0 {
                 return (Vec::new(), 0);
             }
@@ -1118,8 +1188,21 @@ pub(crate) fn layout_direct_bitmap_text(
         } else {
             match code {
                 3 => {
-                    line_percent = i32::from(bytes.get(index + 1).copied().unwrap_or(0));
-                    index += 1;
+                    if utf8 {
+                        if let Some(next) = bytes
+                            .get(index + step_len..)
+                            .and_then(|rest| std::str::from_utf8(rest).ok())
+                            .and_then(|s| s.chars().next())
+                        {
+                            line_percent = next as i32;
+                            index += next.len_utf8();
+                        } else {
+                            line_percent = 0;
+                        }
+                    } else {
+                        line_percent = i32::from(bytes.get(index + 1).copied().unwrap_or(0));
+                        index += 1;
+                    }
                 }
                 4 => wrap = bitmap_width,
                 10 => {
@@ -1129,7 +1212,7 @@ pub(crate) fn layout_direct_bitmap_text(
                 _ => {}
             }
         }
-        index += if double { 2 } else { 1 };
+        index += step_len;
     }
     (glyphs, total)
 }
@@ -1141,6 +1224,21 @@ pub(crate) fn layout_styled_bitmap_text(
     bytes:&[u8],origin:[i32;2],size:u32,width_percent:i32,bold:bool,
     proportional:bool,packed_rgb:u32,wrap:bool,line_pitch_percent:i32,bitmap:[u32;2]
 )->(Vec<DirectTextGlyph>,i32) {
+    layout_styled_bitmap_text_inner(bytes,origin,size,width_percent,bold,proportional,packed_rgb,wrap,line_pitch_percent,bitmap,false)
+}
+
+pub(crate) fn layout_styled_bitmap_text_str(
+    text:&str,origin:[i32;2],size:u32,width_percent:i32,bold:bool,
+    proportional:bool,packed_rgb:u32,wrap:bool,line_pitch_percent:i32,bitmap:[u32;2]
+)->(Vec<DirectTextGlyph>,i32) {
+    layout_styled_bitmap_text_inner(text.as_bytes(),origin,size,width_percent,bold,proportional,packed_rgb,wrap,line_pitch_percent,bitmap,true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_styled_bitmap_text_inner(
+    bytes:&[u8],origin:[i32;2],size:u32,width_percent:i32,bold:bool,
+    proportional:bool,packed_rgb:u32,wrap:bool,line_pitch_percent:i32,bitmap:[u32;2],utf8:bool
+)->(Vec<DirectTextGlyph>,i32) {
     const HANGING:&str=",.､｡:;?!ﾞﾟ･、。，．：；？！゛゜‐]})）〕］｝〉》」』】‘“";
     let mut glyphs=Vec::new();let (mut x,mut y)=(origin[0],origin[1]);let mut lines=1i32;
     let (mut result,mut maximum)=(0i32,0i32);let mut hanging=false;let mut index=0;
@@ -1150,9 +1248,17 @@ pub(crate) fn layout_styled_bitmap_text(
     let font=snapshot_font();let rgb=[(packed_rgb>>16) as u8,(packed_rgb>>8) as u8,packed_rgb as u8];
     let mut allocated=0usize;
     while index<bytes.len() && bytes[index]!=0 {
-        let lead=bytes[index];let double=lead>=0x80&&!(0xA0..0xE0).contains(&lead);
-        let n=if double {2}else{1};let end=(index+n).min(bytes.len());
-        let text=encoding_rs::SHIFT_JIS.decode(&bytes[index..end]).0.into_owned();let ch=text.chars().next().unwrap_or('\0');index=end;
+        let (lead,double,text,ch)=if utf8 {
+            let ch=std::str::from_utf8(&bytes[index..]).ok().and_then(|s|s.chars().next()).unwrap_or('\0');
+            index+=ch.len_utf8().max(1);
+            let double=!ch.is_ascii()&&!('\u{FF61}'..='\u{FF9F}').contains(&ch);
+            (if ch=='\n'{10u8}else{0u8},double,ch.to_string(),ch)
+        }else{
+            let lead=bytes[index];let double=lead>=0x80&&!(0xA0..0xE0).contains(&lead);
+            let n=if double {2}else{1};let end=(index+n).min(bytes.len());
+            let text=encoding_rs::SHIFT_JIS.decode(&bytes[index..end]).0.into_owned();let ch=text.chars().next().unwrap_or('\0');index=end;
+            (lead,double,text,ch)
+        };
         if lead==10 {lines=lines.wrapping_add(1);x=origin[0];y=y.wrapping_add(line_step);hanging=false;if !wrap {maximum=maximum.max(result);result=0;}continue;}
         check_session_coverage(&text);
         let nominal=if double {full}else{full/2};
@@ -1199,21 +1305,31 @@ pub(crate) fn layout_styled_bitmap_text(
 /// monochrome `size` x `size` DIB. 0x7F is drawn as U+2014 and 0xEF40 as
 /// two U+2014; other codes at or above 0xEF40 draw nothing.
 fn direct_text_glyph_cell(code: u32, size: u32, bold: bool) -> Vec<bool> {
-    if !valid_text_raster(size as f32, 1) {
-        return Vec::new();
-    }
-    let mut ink = vec![false; (size * size) as usize];
     let text: String = match code {
         0x7F => "\u{2014}".into(),
         0xEF40 => "\u{2014}\u{2014}".into(),
-        c if c >= 0xEF40 => return ink,
+        c if c >= 0xEF40 => {
+            return if valid_text_raster(size as f32, 1) {
+                vec![false; (size * size) as usize]
+            } else {
+                Vec::new()
+            };
+        }
         c if c < 0x100 => encoding_rs::SHIFT_JIS.decode(&[c as u8]).0.into_owned(),
         c => encoding_rs::SHIFT_JIS
             .decode(&[(c >> 8) as u8, c as u8])
             .0
             .into_owned(),
     };
-    check_session_coverage(&text);
+    direct_text_glyph_cell_str(&text, size, bold)
+}
+
+fn direct_text_glyph_cell_str(text: &str, size: u32, bold: bool) -> Vec<bool> {
+    if !valid_text_raster(size as f32, 1) {
+        return Vec::new();
+    }
+    let mut ink = vec![false; (size * size) as usize];
+    check_session_coverage(text);
     let Some(font) = snapshot_font() else {
         return ink;
     };
