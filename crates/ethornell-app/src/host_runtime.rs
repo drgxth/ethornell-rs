@@ -241,7 +241,15 @@ impl HostRuntime {
                 ethornell_render::FontProvider::load_bytes(bytes, config.font_face_index)?
             }
             (None, Some(path)) => {
-                ethornell_render::FontProvider::load_file(path, config.font_face_index)?
+                let required = if config.gbk { "A日本語中文简体繁體" } else { "A日本語中文" };
+                if cfg!(target_os = "ios") {
+                    match file_policy::scope(&policy, || game_font::load(&policy.resource, required)) {
+                        Some(font) => font,
+                        None => ethornell_render::FontProvider::load_file(path, config.font_face_index)?,
+                    }
+                } else {
+                    ethornell_render::FontProvider::load_file(path, config.font_face_index)?
+                }
             }
             (None, None) => {
                 let required = if config.gbk { "A日本語中文简体繁體" } else { "A日本語中文" };
@@ -275,7 +283,11 @@ impl HostRuntime {
                     return Err(EthornellError::Other(error));
                 }
                 if snapshot::take_missing_glyphs() {
-                    return Err(EthornellError::Other("font lacks bootstrap glyphs".into()));
+                    if cfg!(target_os = "ios") {
+                        tracing::warn!("font lacks some bootstrap glyphs; continuing on iOS");
+                    } else {
+                        return Err(EthornellError::Other("font lacks bootstrap glyphs".into()));
+                    }
                 }
                 Ok(runtime)
             })
@@ -765,9 +777,13 @@ impl HostRuntime {
             return Err(EthornellError::Other(error));
         }
         if snapshot::take_missing_glyphs() {
-            return Err(EthornellError::Other(
-                "font lacks required CPU bitmap/text glyphs".into(),
-            ));
+            if cfg!(target_os = "ios") {
+                tracing::warn!("font lacks some CPU bitmap/text glyphs; continuing on iOS");
+            } else {
+                return Err(EthornellError::Other(
+                    "font lacks required CPU bitmap/text glyphs".into(),
+                ));
+            }
         }
         if let Some(message) = self.runtime.api.host.fatal.take() {
             return Err(EthornellError::Other(message));
