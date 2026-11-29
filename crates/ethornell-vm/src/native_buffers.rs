@@ -385,8 +385,11 @@ impl Vm {
                 }
             }
             0x8a | 0x8b => {
-                let format =
-                    crate::version_system::decode_auto(&self.pop_nullable_buffer_string()?, 6);
+                let format = crate::version_system::decode_auto_with(
+                    &self.pop_nullable_buffer_string()?,
+                    6,
+                    self.graph_text_encoding(),
+                );
                 let offset = if id == 0x8a { self.pop_int()? } else { 0 };
                 let handle = self.pop_int()? as u32;
                 let Some(buffer) = self.native_buffer_kind(handle, 1) else {

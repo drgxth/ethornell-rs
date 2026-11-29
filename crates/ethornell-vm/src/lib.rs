@@ -3949,8 +3949,10 @@ impl Vm {
             BpOpcode::Known { code: 0x66, .. } => {
                 let needle = self.pop_native_string_bytes()?;
                 let haystack = self.pop_native_string_bytes()?;
+                let gbk = self.graph_text_encoding() == encoding_rs::GBK;
                 let found = if let Some(limit) = self.native_string_probe_limit() {
-                    version_system::find_native_string(&haystack, &needle, version_system::encoding_kind(&haystack, limit))?
+                    let kind = version_system::encoding_kind_for(&haystack, limit, gbk);
+                    version_system::find_native_string_with(&haystack, &needle, kind, gbk)?
                         .map_or(-1, |offset| offset as i32)
                 } else if needle.is_empty() {
                     0
@@ -3970,8 +3972,16 @@ impl Vm {
                 let needle = self.pop_native_string_bytes()?;
                 let haystack = self.pop_native_string_bytes()?;
                 let dst = self.pop_ptr()?;
+                let legacy = self.graph_text_encoding();
                 let (replaced, count) = if let Some(limit) = self.native_string_probe_limit() {
-                    version_system::replace_native_string(&haystack, &needle, &replacement, limit, self.native_utf8_enabled())?
+                    version_system::replace_native_string_with(
+                        &haystack,
+                        &needle,
+                        &replacement,
+                        limit,
+                        self.native_utf8_enabled(),
+                        legacy,
+                    )?
                 } else { target_strreplace(&haystack, &needle, &replacement) };
                 self.write_c_string_native_bytes(dst, &replaced)?;
                 self.push_value(Value::Int(count));
@@ -4002,8 +4012,10 @@ impl Vm {
                 } else {
                     let right = self.pop_native_string_bytes()?;
                     let left = self.pop_native_string_bytes()?;
+                    let legacy = self.graph_text_encoding();
                     let equal = if wide {
-                        version_system::decode_auto(&left, 6) == version_system::decode_auto(&right, 6)
+                        version_system::decode_auto_with(&left, 6, legacy)
+                            == version_system::decode_auto_with(&right, 6, legacy)
                     } else {
                         left == right
                     };
@@ -4027,8 +4039,9 @@ impl Vm {
             BpOpcode::Known { code: 0x6c, .. } => {
                 let bytes = self.pop_native_string_bytes()?;
                 let modern = matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
-                let kind = self.native_string_probe_limit().map_or(0, |limit| version_system::encoding_kind(&bytes, limit));
-                let (width, value, double) = version_system::character_info(&bytes, kind)?;
+                let gbk = self.graph_text_encoding() == encoding_rs::GBK;
+                let kind = self.native_string_probe_limit().map_or(0, |limit| version_system::encoding_kind_for(&bytes, limit, gbk));
+                let (width, value, double) = version_system::character_info_with(&bytes, kind, gbk)?;
                 // Modern 1400CAA10 pushes consumed bytes BEFORE the three
                 // legacy outputs. Missing that fourth result corrupts BP's
                 // operand ring even though all dispatch slots are present.
@@ -4044,10 +4057,11 @@ impl Vm {
                 let mut bytes = self.read_shadowed_c_string_bytes(ptr)?;
                 // 42EA80 only folds ASCII and skips CP932 pairs. Modern
                 // 4F5E40 probes the buffer before choosing CP932 or UTF-8.
-                let cp932 = self.native_string_probe_limit().is_none_or(|limit| version_system::encoding_kind(&bytes, limit) == 0);
+                let gbk = self.graph_text_encoding() == encoding_rs::GBK;
+                let cp932 = self.native_string_probe_limit().is_none_or(|limit| version_system::encoding_kind_for(&bytes, limit, gbk) == 0);
                 let mut index = 0;
                 while index < bytes.len() {
-                    if cp932 && is_sjis_lead_byte(bytes[index]) && index + 1 < bytes.len() {
+                    if cp932 && self.is_legacy_lead_byte(bytes[index]) && index + 1 < bytes.len() {
                         index += 2;
                     } else {
                         bytes[index].make_ascii_lowercase();
@@ -5519,7 +5533,8 @@ impl Vm {
                         self.memory[range.clone()].fill(0);
                         for (index, record) in records.into_iter().take(count).enumerate() {
                             let base = range.start + index * 128;
-                            let (encoded, _, _) = encoding_rs::SHIFT_JIS.encode(&record.text);
+                            let encoded =
+                                version_system::encode_legacy(&record.text, self.graph_text_encoding());
                             let text_len = encoded.len().min(95);
                             self.memory[base..base + text_len]
                                 .copy_from_slice(&encoded[..text_len]);
@@ -8239,10 +8254,9 @@ impl Vm {
         let spacing = api.text_character_spacing();
         let mut width = 0i32;
         if self.native_utf8_enabled() {
-            // BP code literals still contain CP932 bytes in the Japanese release.
-            let text = std::str::from_utf8(&text)
-                .map(Cow::Borrowed)
-                .unwrap_or_else(|_| encoding_rs::SHIFT_JIS.decode(&text).0);
+            // BP code literals still contain legacy bytes when not UTF-8.
+            let legacy = self.graph_text_encoding();
+            let text = version_system::decode_auto_with(&text, 6, legacy);
             for unit in text.encode_utf16() {
                 let narrow = unit < 0x80 || (0xff61..=0xff9f).contains(&unit);
                 width = width
@@ -8254,7 +8268,7 @@ impl Vm {
         }
         let mut index = 0;
         while index < text.len() {
-            let double = is_sjis_lead_byte(text[index]) && text.get(index + 1).is_some_and(|&b| b != 0);
+            let double = self.is_legacy_lead_byte(text[index]) && text.get(index + 1).is_some_and(|&b| b != 0);
             width = width
                 .wrapping_add(if double { cell } else { cell / 2 })
                 .wrapping_add(spacing);
@@ -8271,7 +8285,8 @@ impl Vm {
         let width_percent = self.pop_int()?;
         let font_size = self.pop_int()?;
         let font = self.pop_int()?;
-        let text = self.pop_string_lossy()?;
+        let raw_text = self.pop_value()?;
+        let text = self.value_as_string_with_encoding(raw_text, self.graph_text_encoding())?;
         let count_destination = self.pop_ptr()?;
         let destination = self.pop_ptr()?;
         if !api.native_font_registered(font) {
@@ -8609,12 +8624,17 @@ impl Vm {
         encoding: &'static encoding_rs::Encoding,
     ) -> VmResult<String> {
         let bytes = self.read_c_string_bytes(ptr)?;
-        // This confirmed native revision's81:21 and sentence-table lookup
+        // This confirmed native revision's 81:21 and sentence-table lookup
         // produce UTF-8 buffers. Raw memcpy/strcpy may intentionally drop the
         // synthetic String shadow; preserve the actual native bytes rather
         // than reinterpret valid UTF-8 as legacy CP932/graph GBK mojibake.
-        if self.native_utf8_enabled() {
-            if let Ok(text)=std::str::from_utf8(&bytes) {return Ok(text.to_owned());}
+        let gbk = encoding == encoding_rs::GBK;
+        if (self.native_utf8_enabled() || self.native_string_probe_limit().is_some())
+            && version_system::encoding_kind_for(&bytes, 6, gbk) == 1
+        {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                return Ok(text.to_owned());
+            }
         }
         let bytes = if encoding == encoding_rs::SHIFT_JIS {
             engine_shift_jis_bytes(&bytes)
@@ -8734,6 +8754,13 @@ impl Vm {
         self.memory[start + bytes.len()] = 0;
         self.trace_watch_write(ptr, bytes.len().saturating_add(1), 0, "write_c_string");
         Ok(())
+    }
+    fn is_legacy_lead_byte(&self, byte: u8) -> bool {
+        if self.graph_text_encoding() == encoding_rs::GBK {
+            (0x81..=0xfe).contains(&byte)
+        } else {
+            is_sjis_lead_byte(byte)
+        }
     }
     fn encode_native_string<'a>(&self,text:&'a str)->std::borrow::Cow<'a,[u8]> {
         if self.native_utf8_enabled() {
@@ -9210,6 +9237,7 @@ impl Vm {
     /// sub_46C310's length checks (31, 31, 31, 255, 511 bytes) with the
     /// caller's fatal texts: Sys80:94 (sub_48A730) or Sys80:96 (sub_48A960).
     fn validate_structured_history_record(
+        &self,
         record: &system80_state::StructuredHistoryRecord,
         from_buffer: bool,
     ) -> VmResult<()> {
@@ -9230,15 +9258,21 @@ impl Vm {
                 "",
             ]
         };
+        let graph_encoding = self.graph_text_encoding();
         let fields = [
-            (&record.short_text[0], 32),
-            (&record.short_text[1], 32),
-            (&record.short_text[2], 32),
-            (&record.text, 256),
-            (&record.extended_text, 512),
+            (&record.short_text[0], 32, encoding_rs::SHIFT_JIS),
+            (&record.short_text[1], 32, encoding_rs::SHIFT_JIS),
+            (&record.short_text[2], 32, graph_encoding),
+            (&record.text, 256, graph_encoding),
+            (&record.extended_text, 512, graph_encoding),
         ];
-        for ((text, limit), message) in fields.into_iter().zip(messages) {
-            if encoding_rs::SHIFT_JIS.encode(text).0.len() >= limit {
+        for ((text, limit, encoding), message) in fields.into_iter().zip(messages) {
+            let byte_len = if self.native_utf8_enabled() {
+                text.len()
+            } else {
+                version_system::encode_legacy(text, encoding).len()
+            };
+            if byte_len >= limit {
                 return Err(VmError::Runtime(message.replace("{}", &(limit - 1).to_string())));
             }
         }
@@ -9254,18 +9288,29 @@ impl Vm {
         for index in 1..9 {
             values[index] = self.read_int(ptr + 64 + (index as u32 - 1) * 4, 2)? as i32;
         }
+        let graph_encoding = self.graph_text_encoding();
         let record = system80_state::StructuredHistoryRecord {
             values,
             short_text: [
                 self.read_c_string(ptr + 160)?,
                 self.read_c_string(ptr + 192)?,
-                self.read_c_string(ptr + 224)?,
+                self.read_c_string_with_encoding(ptr + 224, graph_encoding)?,
             ],
-            text: self.read_c_string(ptr + 256)?,
-            extended_text: self.read_c_string(ptr + 512)?,
+            text: self.read_c_string_with_encoding(ptr + 256, graph_encoding)?,
+            extended_text: self.read_c_string_with_encoding(ptr + 512, graph_encoding)?,
         };
-        Self::validate_structured_history_record(&record, true)?;
+        self.validate_structured_history_record(&record, true)?;
         Ok(record)
+    }
+
+    fn write_graph_history_c_string(&mut self, ptr: u32, text: &str) -> VmResult<()> {
+        let encoding = self.graph_text_encoding();
+        if self.native_utf8_enabled() || encoding == encoding_rs::SHIFT_JIS {
+            self.write_c_string(ptr, text)
+        } else {
+            let encoded = version_system::encode_legacy(text, encoding);
+            self.write_c_string_native_bytes(ptr, &encoded)
+        }
     }
 
     fn write_structured_history_record(
@@ -9287,10 +9332,10 @@ impl Vm {
         }
         self.write_c_string(ptr + 160, &record.short_text[0])?;
         self.write_c_string(ptr + 192, &record.short_text[1])?;
-        self.write_c_string(ptr + 224, &record.short_text[2])?;
-        self.write_c_string(ptr + 256, &record.text)?;
+        self.write_graph_history_c_string(ptr + 224, &record.short_text[2])?;
+        self.write_graph_history_c_string(ptr + 256, &record.text)?;
         if include_extended && !record.extended_text.is_empty() {
-            self.write_c_string(ptr + 512, &record.extended_text)?;
+            self.write_graph_history_c_string(ptr + 512, &record.extended_text)?;
         }
         Ok(())
     }
@@ -9317,8 +9362,11 @@ impl Vm {
     }
 
     fn sys80_94_append_structured_history_fields(&mut self) -> VmResult<Value> {
-        let text = self.pop_string_lossy()?;
-        let short3 = self.pop_string_lossy()?;
+        let graph_encoding = self.graph_text_encoding();
+        let text_val = self.pop_value()?;
+        let text = self.value_as_string_with_encoding(text_val, graph_encoding)?;
+        let short3_val = self.pop_value()?;
+        let short3 = self.value_as_string_with_encoding(short3_val, graph_encoding)?;
         let short2 = self.pop_string_lossy()?;
         let short1 = self.pop_string_lossy()?;
         let mut popped = [0i32; 9];
@@ -9332,7 +9380,7 @@ impl Vm {
             text,
             extended_text: String::new(),
         };
-        Self::validate_structured_history_record(&record, false)?;
+        self.validate_structured_history_record(&record, false)?;
         self.system80_shared
             .lock()
             .map_err(|_| VmError::Runtime("system80 shared state poisoned".into()))?
@@ -10302,7 +10350,7 @@ impl Vm {
                         if lead == 0 {
                             break;
                         }
-                        let unit = if (0x81..=0x9f).contains(&lead) || lead >= 0xe0 && lead <= 0xfc {
+                        let unit = if self.is_legacy_lead_byte(lead) {
                             let trail = self.read_int(at.wrapping_add(1), 0)?;
                             at = at.wrapping_add(2);
                             u32::from(lead) << 8 | trail
@@ -12150,7 +12198,7 @@ impl Vm {
             let text_slot = matches!(
                 (group, id),
                 (0x90, 0x90)
-                    | (0x91, 0x91 | 0x93 | 0x9C | 0x9D)
+                    | (0x91, 0x90 | 0x91 | 0x92 | 0x93 | 0x94 | 0x95 | 0x96 | 0x9B | 0x9C | 0x9D | 0x9E | 0x9F)
                     | (0x92, 0x1C | 0x1D | 0x1E | 0x1F | 0x90 | 0x91 | 0x9C)
             );
             let encoding = if text_slot {
@@ -12603,6 +12651,9 @@ impl Vm {
             if self
                 .read_c_string(ptr)
                 .is_ok_and(|decoded| decoded == *text)
+                || self
+                    .read_c_string_with_encoding(ptr, self.graph_text_encoding())
+                    .is_ok_and(|decoded| decoded == *text)
             {
                 return Ok(raw);
             }
@@ -12618,9 +12669,10 @@ impl Vm {
         // %s arguments, format UTF-16, then encode with the selected mode.
         // %c is replaced with its original low byte AFTER that conversion.
         let wide = matches!(self.native_abi_profile, NativeAbiProfile::Modern | NativeAbiProfile::ModernFused);
+        let legacy = self.graph_text_encoding();
         let decoded_format;
         let fmt = if wide {
-            decoded_format = version_system::decode_auto(fmt, 6);
+            decoded_format = version_system::decode_auto_with(fmt, 6, legacy);
             decoded_format.as_bytes()
         } else { fmt };
         let mut byte_characters = VecDeque::new();
@@ -12721,7 +12773,7 @@ impl Vm {
                     let length = field.iter().position(|&b| b == 0).unwrap_or(field.len());
                     field.truncate(length);
                     if wide {
-                        let mut units: Vec<u16> = version_system::decode_auto(&field, 6).encode_utf16().collect();
+                        let mut units: Vec<u16> = version_system::decode_auto_with(&field, 6, legacy).encode_utf16().collect();
                         if let Some(limit) = precision { units.truncate(limit); }
                         field = String::from_utf16_lossy(&units).into_bytes();
                     } else {
@@ -12747,7 +12799,11 @@ impl Vm {
         }
         if wide {
             let text = String::from_utf8(output).expect("wide format and fields are UTF-8");
-            let mut encoded = self.encode_native_string(&text).into_owned();
+            let mut encoded = if self.native_utf8_enabled() {
+                text.into_bytes()
+            } else {
+                version_system::encode_legacy(&text, legacy)
+            };
             for byte in &mut encoded {
                 if *byte == 0x1a {
                     *byte = byte_characters.pop_front().ok_or_else(|| VmError::Runtime("unmatched sprintf byte-character marker".into()))?;

@@ -7,7 +7,7 @@ impl Vm {
         if self.native_utf8_enabled() {
             text.as_bytes().to_vec()
         } else {
-            crate::version_system::encode_cp932(text)
+            crate::version_system::encode_legacy(text, self.graph_text_encoding())
         }
     }
 
@@ -104,7 +104,7 @@ impl Vm {
                     'c' => (Vec::new(), vec![self.pop_int()? as u8], false),
                     's' => {
                         let bytes = self.pop_native_string_bytes()?;
-                        let text = crate::version_system::decode_auto(&bytes, 6);
+                        let text = crate::version_system::decode_auto_with(&bytes, 6, self.graph_text_encoding());
                         let text = if let Some(limit) = precision {
                             let mut used = 0;
                             text.chars()

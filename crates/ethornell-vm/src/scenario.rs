@@ -1,5 +1,5 @@
 use crate::{Value, Vm, VmResult};
-use ethornell_script::bcs::{BcsCommand, BcsValue, parse_bcs};
+use ethornell_script::bcs::{BcsCommand, BcsValue, parse_bcs_with_encoding};
 
 const BCS_MAGIC: &[u8] = b"BurikoCompiledScriptVer1.00\0";
 const BCS_RET_OPCODE: u32 = 0x1b;
@@ -24,7 +24,7 @@ impl Vm {
         base: u32,
         bytes: &[u8],
     ) -> VmResult<()> {
-        let Some(program) = parse_bcs(bytes) else {
+        let Some(program) = parse_bcs_with_encoding(bytes, self.graph_text_encoding()) else {
             return Ok(());
         };
 
@@ -65,7 +65,7 @@ impl Vm {
             );
             return Ok(());
         };
-        let Some(program) = parse_bcs(&bytes) else {
+        let Some(program) = parse_bcs_with_encoding(&bytes, self.graph_text_encoding()) else {
             tracing::warn!(
                 script_name,
                 body_length,
@@ -222,7 +222,7 @@ impl Vm {
             let total_len = body_start.checked_add(body_length)?;
             if start.checked_add(total_len)? <= self.memory.len() {
                 let bytes = self.memory[start..start + total_len].to_vec();
-                if let Some(program) = parse_bcs(&bytes) {
+                if let Some(program) = parse_bcs_with_encoding(&bytes, self.graph_text_encoding()) {
                     fallback = Some((start as u32, bytes.clone()));
                     if bcs_matches_script_name(&program, script_name) {
                         matched = Some((start as u32, bytes));
