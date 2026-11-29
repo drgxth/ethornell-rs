@@ -1,4 +1,4 @@
-use encoding_rs::SHIFT_JIS;
+use encoding_rs::{Encoding, SHIFT_JIS};
 use serde::Serialize;
 
 const MAGIC: &[u8] = b"BurikoCompiledScriptVer1.00\0";
@@ -60,6 +60,10 @@ pub enum BcsValue {
 }
 
 pub fn parse_bcs(buf: &[u8]) -> Option<BcsProgram> {
+    parse_bcs_with_encoding(buf, SHIFT_JIS)
+}
+
+pub fn parse_bcs_with_encoding(buf: &[u8], encoding: &'static Encoding) -> Option<BcsProgram> {
     if !buf.starts_with(MAGIC) || buf.len() < MAGIC.len() + 4 {
         return None;
     }
@@ -72,7 +76,7 @@ pub fn parse_bcs(buf: &[u8]) -> Option<BcsProgram> {
 
     let (namespaces, subs, mut warnings) = parse_symbol_header(buf, header_size);
     let (commands, code_end, executable_end) =
-        parse_commands(buf, body_start, &subs, &mut warnings);
+        parse_commands(buf, body_start, &subs, &mut warnings, encoding);
     let (symbols, resolver_end) = parse_resolver_table(buf, body_start);
 
     Some(BcsProgram {
@@ -196,6 +200,7 @@ fn parse_commands(
     body_start: usize,
     subs: &[BcsSub],
     warnings: &mut Vec<String>,
+    encoding: &'static Encoding,
 ) -> (Vec<BcsCommand>, usize, usize) {
     let mut commands = Vec::new();
     let mut queued_starts = vec![body_start];
@@ -217,7 +222,7 @@ fn parse_commands(
         {
             continue;
         }
-        let (chunk, chunk_end) = parse_command_chunk(buf, start, body_start, warnings);
+        let (chunk, chunk_end) = parse_command_chunk(buf, start, body_start, warnings, encoding);
         let scanned_end = chunk
             .last()
             .map(|command| command.file_offset.saturating_add(4))
@@ -274,6 +279,7 @@ fn parse_command_chunk(
     start: usize,
     body_start: usize,
     warnings: &mut Vec<String>,
+    encoding: &'static Encoding,
 ) -> (Vec<BcsCommand>, usize) {
     let mut pos = start;
     let mut data_start = buf.len();
@@ -342,7 +348,7 @@ fn parse_command_chunk(
                     let offset = read_u32(buf, pos).unwrap_or_default();
                     pos += 4;
                     let string_file_offset = body_start.saturating_add(offset as usize);
-                    if let Some((text, _)) = read_sjis_z(buf, string_file_offset) {
+                    if let Some((text, _)) = read_encoded_z(buf, string_file_offset, encoding) {
                         string_refs.push(BcsStringRef {
                             offset: string_file_offset as u32,
                             text: text.clone(),
@@ -630,9 +636,17 @@ fn read_int_args(
 }
 
 fn read_sjis_z(buf: &[u8], offset: usize) -> Option<(String, usize)> {
+    read_encoded_z(buf, offset, SHIFT_JIS)
+}
+
+fn read_encoded_z(
+    buf: &[u8],
+    offset: usize,
+    encoding: &'static Encoding,
+) -> Option<(String, usize)> {
     let rest = buf.get(offset..)?;
     let len = rest.iter().position(|byte| *byte == 0)?;
-    let (text, _, _) = SHIFT_JIS.decode(&rest[..len]);
+    let (text, _, _) = encoding.decode(&rest[..len]);
     Some((text.into_owned(), offset + len + 1))
 }
 
