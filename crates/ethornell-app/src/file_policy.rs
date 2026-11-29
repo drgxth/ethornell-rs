@@ -501,6 +501,18 @@ impl FilePolicy {
             // links. A replaced ancestor cannot redirect the subsequent open.
             let absolute = path.canonicalize().map_err(|e|policy_error(stage,e))?;
             let expected = std::fs::metadata(&absolute).map_err(|e|policy_error(stage+1,e))?;
+            if cfg!(target_os = "ios") {
+                let dir = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&absolute)
+                    .map_err(|e| policy_error(stage + 4, e))?;
+                let bound = dir.metadata().map_err(|e| policy_error(stage + 5, e))?;
+                if !bound.is_dir() || (bound.dev(), bound.ino()) != (expected.dev(), expected.ino()) {
+                    return Err(policy_error(stage + 6, io::Error::from(io::ErrorKind::PermissionDenied)));
+                }
+                return Ok((absolute, dir));
+            }
             // Android's /data and /data/user/0 can be execute-only to an app.
             // O_RDONLY would require unrelated ancestor listing permission.
             // O_PATH retains only traversal capability; nofollow still rejects
